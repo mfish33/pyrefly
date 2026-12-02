@@ -47,6 +47,7 @@ use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
 use crate::alt::callable::ConstructorArguments;
+use crate::alt::callable::InferredCall;
 use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::class::class_field::ClassAttribute;
 use crate::alt::class::class_field::DescriptorBase;
@@ -2350,7 +2351,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         return_errors: &ErrorCollector,
         context: Option<&dyn Fn() -> ErrorContext>,
         hint: Option<HintRef>,
-        ctor_targs: Option<&mut TArgs>,
+        mut ctor_targs: Option<&mut TArgs>,
     ) -> CallOutcome {
         let solver = self.for_intersection_arguments();
         let call = CallWithTypes::new();
@@ -2376,32 +2377,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .iter()
                 .flat_map(|member| &member.constructor_witnesses),
         );
-        for arg in &args {
-            let (CallArg::Arg(value) | CallArg::Star(value, _)) = arg;
-            if let TypeOrExpr::Type(ty, _) = value.as_type_or_expr() {
-                roots.push(ty);
-            }
-        }
-        for keyword in &keywords {
-            if let TypeOrExpr::Type(ty, _) = keyword.value.as_type_or_expr() {
-                roots.push(ty);
-            }
-        }
         roots.extend(hint_ty.as_ref());
-        // Deferred containers can capture the unpinned answer whose first use is this call.
-        let first_use_types = self.active_first_use_types();
-        roots.extend(first_use_types.iter());
-        let lambda_snapshot = self.snapshot_lambda_param_types();
-        roots.extend(lambda_snapshot.iter().filter_map(|(_, ty)| ty.as_ref()));
         let mut accepted = Vec::new();
         let mut failures = Vec::new();
         for (index, member) in targets.iter().enumerate() {
             let _lambda_context = self.enter_lambda_binding_context([]);
-            let snapshot = self.solver().snapshot_reachable_vars(&roots);
+            let snapshot =
+                self.snapshot_call_inference(&roots, &args, &keywords, ctor_targs.as_deref());
             let arg_errors = self.error_collector();
             let attempt_errors = self.error_collector();
             let attempt_return_errors = self.error_collector();
-            let mut attempt_targs = ctor_targs.as_ref().map(|targs| (**targs).clone());
             let outcome = solver.call_infer_with_callee_range(
                 member.target.clone(),
                 &args,
@@ -2413,7 +2398,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 &attempt_return_errors,
                 context,
                 hint_ty.as_ref().map(HintRef::soft),
-                attempt_targs.as_mut(),
+                ctor_targs.as_deref_mut(),
             );
             if attempt_errors.has_hard() {
                 failures.push((index, arg_errors, attempt_errors, attempt_return_errors));
@@ -2438,8 +2423,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     lambda_types,
                 });
             }
-            self.solver().restore_vars(snapshot);
-            self.restore_lambda_param_types(&lambda_snapshot);
+            self.restore_call_inference(snapshot, ctor_targs.as_deref_mut());
         }
         let Some((representative, first)) = accepted
             .iter()
@@ -2657,7 +2641,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &call_errors_with_hint,
                     context,
                     hint,
-                    Some(&res_no_hint.4),
+                    Some(&res_no_hint.defaults_used),
                     ctor_targs_with_hint.as_mut(),
                 );
                 if !call_errors_with_hint.has_hard()
@@ -2692,7 +2676,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         {
             *targs = chosen_targs;
         }
-        let (ty, specialization_errors, return_type_errors, argmap, _, overload_table) = chosen_res;
+        let InferredCall {
+            ty,
+            specialization_errors,
+            return_type_errors,
+            argmap,
+            overload_table,
+            ..
+        } = chosen_res;
         if let Ok(errors) = Vec1::try_from_vec(specialization_errors) {
             self.add_specialization_errors(errors, arguments_range, call_errors, context);
         }

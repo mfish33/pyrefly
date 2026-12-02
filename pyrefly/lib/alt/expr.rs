@@ -143,7 +143,7 @@ pub enum TypeOrExpr<'a> {
     Expr(&'a Expr),
 }
 
-/// Inference under concrete hints, owned by one constructor argument.
+/// Inference under concrete hints, owned by one call argument.
 /// The key preserves hint member order and distinguishes inference without a hint.
 #[derive(Debug, Default)]
 pub struct ArgumentCache {

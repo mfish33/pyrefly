@@ -13,6 +13,7 @@ use std::cell::RefMut;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::iter;
 use std::mem;
 use std::sync::Arc;
 
@@ -1057,12 +1058,16 @@ impl Solver {
         nonvars.into_iter().chain(wrapped_vars).chain(bare_vars)
     }
 
+    /// Preserve one overload candidate's inferences before its probe restores the solver state.
+    /// `branch_errors` have already been removed from the global error map: they belong to fresh
+    /// parameters created during this candidate's probe, which its snapshot cannot restore.
     pub(crate) fn extract_overload_branch(
         &self,
         branch_index: usize,
         vars: &[Var],
         param_vars: &SmallSet<Var>,
         free_quantified_vars_in_call: &SmallSet<Var>,
+        mut branch_errors: Vec<TypeVarSpecializationError>,
     ) -> OverloadBranch {
         let variables = self.variables.lock();
         let values: SmallMap<Var, Variable> = vars
@@ -1075,17 +1080,32 @@ impl Solver {
             .filter(|var| free_quantified_vars_in_call.contains(var))
             .collect();
         let instantiation_errors = self.instantiation_errors.read();
-        let errors = vars
-            .iter()
-            .filter_map(|var| instantiation_errors.get(var).cloned())
-            .collect();
+        // Errors on pre-existing captured vars are still in the map until the probe restores
+        // its snapshot. Copy them into the candidate so surviving branches can report them later.
+        branch_errors.extend(
+            vars.iter()
+                .filter_map(|var| instantiation_errors.get(var).cloned()),
+        );
         OverloadBranch {
             branch_index,
             values,
             param_vars: param_vars.clone(),
             free_quantified_vars,
-            errors,
+            errors: branch_errors,
         }
+    }
+
+    /// Remove errors on fresh branch-local parameters from the solver-wide error map.
+    /// The caller attaches them to a captured candidate, or drops them if matching failed.
+    /// Leaving them in the map would report errors even after their branch has been eliminated.
+    pub(super) fn take_instantiation_errors(
+        &self,
+        vars: &[Var],
+    ) -> Vec<TypeVarSpecializationError> {
+        let mut errors = self.instantiation_errors.write();
+        vars.iter()
+            .filter_map(|var| errors.shift_remove(var))
+            .collect()
     }
 
     /// Build a result once per overload table row, with that row's Var answers installed, so the
@@ -1116,6 +1136,56 @@ impl Solver {
                 .collect(),
         )
         .expect("a nonempty overload table produces at least one result")
+    }
+
+    /// Keep a constructor's alternative type arguments correlated until its instance is built.
+    /// Equal columns remain ordinary types; varying columns are read once per solution row.
+    pub(crate) fn retain_targ_solutions(
+        &self,
+        targs: &mut TArgs,
+        solutions: Vec<Vec<Type>>,
+        uniques: &UniqueFactory,
+        env: &dyn TypeEnv,
+    ) -> OverloadTable {
+        assert!(
+            !solutions.is_empty(),
+            "type arguments need at least one solution"
+        );
+        assert!(solutions.iter().all(|row| row.len() == targs.len()));
+        let mut columns = Vec::new();
+        for (index, targ) in targs.as_mut().iter_mut().enumerate() {
+            let first = &solutions[0][index];
+            if solutions.iter().all(|row| &row[index] == first) {
+                *targ = first.clone();
+                continue;
+            }
+            let var = Var::new(uniques);
+            let answer = unions(
+                solutions.iter().map(|row| row[index].clone()).collect(),
+                env,
+                &self.heap,
+            );
+            self.variables
+                .lock()
+                .insert_fresh(var, Variable::answer(answer));
+            *targ = var.to_type(&self.heap);
+            columns.push((index, var));
+        }
+        if columns.is_empty() {
+            return OverloadTable::default();
+        }
+        OverloadTable {
+            rows: solutions
+                .into_iter()
+                .map(|row| OverloadRow {
+                    values: columns
+                        .iter()
+                        .map(|(index, var)| (*var, row[*index].clone()))
+                        .collect(),
+                })
+                .collect(),
+            ambiguous: false,
+        }
     }
 
     /// Finish the type returned from a function call.
@@ -3309,6 +3379,7 @@ impl CallBoundary {
             argument_side: ArgumentSide::default(),
             argument: None,
             boundary: Some(self),
+            union_choices: None,
             shape_extension_vars: None,
             shape_extension_binding_source: None,
         }
@@ -3380,6 +3451,71 @@ impl Drop for CallBoundary {
     }
 }
 
+/// A union arm selected while checking one complete call attempt.
+#[derive(Debug)]
+struct UnionChoice {
+    selected: usize,
+    /// Successful wrapped matches exclude the bare-TypeVar fallback arms from this count.
+    count: usize,
+    /// Bare TypeVars follow the other arms and serve as less specific fallbacks.
+    fallback_start: usize,
+}
+
+/// Enumerates union choices across complete call attempts, keeping each arm's inferences together.
+/// A later argument may reject an earlier choice, including a ParamSpec already used for arity.
+/// Replaying the same prefix visits the same choices; advancing discards the dependent suffix.
+#[derive(Debug, Default)]
+pub(crate) struct UnionChoices {
+    choices: Vec<UnionChoice>,
+    cursor: usize,
+    /// Choices made after the first reported argument error cannot repair that error.
+    failed_prefix: Option<usize>,
+}
+
+impl UnionChoices {
+    fn select(&mut self, count: usize, fallback_start: usize) -> usize {
+        if self.cursor == self.choices.len() {
+            self.choices.push(UnionChoice {
+                selected: 0,
+                count,
+                fallback_start,
+            });
+        }
+        let choice = &self.choices[self.cursor];
+        assert!(
+            choice.count <= count && choice.fallback_start == fallback_start,
+            "a replayed union must preserve its arms and their matching order"
+        );
+        self.cursor += 1;
+        choice.selected
+    }
+
+    /// Advance the last choice with an untried arm, discarding the suffix that depends on it.
+    pub(crate) fn advance(&mut self, accepted: bool) -> bool {
+        self.choices
+            .truncate(self.failed_prefix.take().unwrap_or(self.cursor));
+        self.cursor = 0;
+        if accepted {
+            // Keep the usual preference for wrapped patterns once the complete call succeeds.
+            // For example, matching Awaitable[T] must not also infer T = Awaitable[Result]
+            // through a bare T arm. Before a full success, either arm may still be needed.
+            for choice in &mut self.choices {
+                if choice.selected < choice.fallback_start {
+                    choice.count = choice.fallback_start;
+                }
+            }
+        }
+        while let Some(choice) = self.choices.last_mut() {
+            choice.selected += 1;
+            if choice.selected < choice.count {
+                return true;
+            }
+            self.choices.pop();
+        }
+        false
+    }
+}
+
 /// Recursive subset-checking context. Boundary ownership remains with `CallBoundary`.
 #[derive(Clone, Debug, Default)]
 pub struct CallContext<'subset> {
@@ -3388,11 +3524,32 @@ pub struct CallContext<'subset> {
     /// Which argument of the call is being checked, when one is.
     argument: Option<ArgumentKey>,
     boundary: Option<&'subset CallBoundary>,
+    union_choices: Option<&'subset Mutex<UnionChoices>>,
     shape_extension_vars: Option<Arc<SmallSet<Var>>>,
     shape_extension_binding_source: Option<Var>,
 }
 
 impl<'subset> CallContext<'subset> {
+    pub(crate) fn with_union_choices(mut self, choices: &'subset Mutex<UnionChoices>) -> Self {
+        self.union_choices = Some(choices);
+        self
+    }
+
+    pub(super) fn select_union_arm(&self, count: usize, fallback_start: usize) -> Option<usize> {
+        self.union_choices
+            .map(|choices| choices.lock().select(count, fallback_start))
+    }
+
+    /// Later arguments cannot repair an error already reported by this call attempt.
+    pub(crate) fn reject_union_attempt(&self) {
+        if let Some(choices) = self.union_choices {
+            let mut choices = choices.lock();
+            let cursor = choices.cursor;
+            let failed_prefix = choices.failed_prefix.get_or_insert(cursor);
+            *failed_prefix = (*failed_prefix).min(cursor);
+        }
+    }
+
     pub fn outside() -> Self {
         Self::default()
     }
@@ -3421,6 +3578,26 @@ impl<'subset> CallContext<'subset> {
         } else {
             Err(handle)
         }
+    }
+
+    /// Return a checkpoint into the handles registered for call finalization.
+    /// One handle can contain several parameters, so this counts handles rather than Var IDs.
+    pub(crate) fn deferred_quantified_count(&self) -> usize {
+        self.boundary.map_or(0, |boundary| {
+            boundary.state().lock().quantified_handles.len()
+        })
+    }
+
+    /// Collect parameters from handles registered since the checkpoint, including nested matches.
+    /// The handles stay registered for normal call finalization; only their errors move to branches.
+    pub(crate) fn deferred_quantified_vars_since(&self, start: usize) -> Vec<Var> {
+        let Some(boundary) = self.boundary else {
+            return Vec::new();
+        };
+        boundary.state().lock().quantified_handles[start..]
+            .iter()
+            .flat_map(|handle| handle.vars().iter().copied())
+            .collect()
     }
 
     pub fn with_argument_side(mut self, argument_side: ArgumentSide) -> Self {
@@ -3464,6 +3641,7 @@ impl<'subset> CallContext<'subset> {
         // boundary's already-recorded branches.
         self.matched_argument = Default::default();
         self.argument_side = Default::default();
+        self.union_choices = None;
         self.shape_extension_vars = Default::default();
         self.shape_extension_binding_source = None;
         self
@@ -3836,6 +4014,110 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
         }
     }
 
+    /// Combine T <: upper with T <: declared, preserving possible common subclasses.
+    /// `declared` starts as the TypeVar's bound and may already include earlier upper evidence.
+    fn constrain_upper_bound(
+        &mut self,
+        upper: &Type,
+        declared: &Type,
+    ) -> Result<Type, SubsetError> {
+        // Subtype checks can infer variables embedded in either type. A failed comparison must
+        // restore those variables before the next comparison tries a different relationship.
+        let vars = upper
+            .collect_maybe_placeholder_vars()
+            .into_iter()
+            .chain(declared.collect_maybe_placeholder_vars())
+            .collect::<Vec<_>>();
+        // A tighter inferred upper already enforces the current bound: bool <: int, for example.
+        if self
+            .with_snapshot(&vars, |me| me.is_subset_eq(upper, declared))
+            .is_ok()
+        {
+            return Ok(upper.clone());
+        }
+        // A broader inferred upper adds no restriction: T <: int already implies T <: object.
+        if self
+            .with_snapshot(&vars, |me| me.is_subset_eq(declared, upper))
+            .is_ok()
+        {
+            return Ok(declared.clone());
+        }
+        // Incomparable types may share a subclass. Keep their intersection when it is possible,
+        // while rolling back incidental inference from exploring that intersection.
+        let intersection = self.probe(&vars, |me| {
+            me.type_order.intersect_upper_bounds(upper, declared)
+        });
+        if intersection.is_never() {
+            return Err(SubsetError::Other);
+        }
+        Ok(intersection)
+    }
+
+    /// Normalize upper evidence for a bounded TypeVar before an eager solve can use it.
+    /// A callback accepting object supplies T <: object, but for T: int the usable upper bound
+    /// is int. Store that combined requirement even when the eventual solve only reads evidence.
+    /// Other parameter kinds and restrictions retain their specialized inference policies.
+    fn constrain_var_upper_bound(&mut self, var: Var, upper: Type) -> Type {
+        // Gradual and placeholder types supply fallback evidence. After an error is recorded,
+        // preserve the existing recovery path instead of trying to normalize rejected evidence.
+        if upper.is_any()
+            || upper.is_placeholder()
+            || self.solver.instantiation_errors.read().contains_key(&var)
+        {
+            return upper;
+        }
+        // Copy the required state before subtype checks, which also acquire the variables lock.
+        let (name, mut combined, previous) = {
+            let variables = self.solver.variables.lock();
+            let variable = variables.get(var);
+            let Variable::Quantified {
+                quantified,
+                bounds,
+                bound_override,
+            } = &*variable
+            else {
+                return upper;
+            };
+            if quantified.kind() != QuantifiedKind::TypeVar {
+                return upper;
+            }
+            let Restriction::Bound(declared) = effective_restriction(quantified, bound_override)
+            else {
+                return upper;
+            };
+            (
+                quantified.name().clone(),
+                declared.clone(),
+                bounds.upper.clone(),
+            )
+        };
+        // All upper requirements must hold together. Checking each against the declaration alone
+        // would lose earlier narrowing: (int | str) and (int | bytes) together require int.
+        for inferred in previous.iter().chain(iter::once(&upper)) {
+            if inferred.is_any() || inferred.is_placeholder() {
+                continue;
+            }
+            match self.constrain_upper_bound(inferred, &combined) {
+                Ok(narrowed) => combined = narrowed,
+                Err(_) => {
+                    self.solver.instantiation_errors.write().insert(
+                        var,
+                        TypeVarSpecializationError::BadBoundSpecialization {
+                            name,
+                            got: upper.clone(),
+                            want: combined,
+                        },
+                    );
+                    // Return the original evidence for recovery. Solver::with_snapshot rejects
+                    // attempts that add errors on variables it covers, even if their comparisons
+                    // return Ok.
+                    return upper;
+                }
+            }
+        }
+        combined
+    }
+
     /// is_subset_eq_var(t1, Quantified)
     fn is_subset_eq_quantified(
         &mut self,
@@ -4191,10 +4473,13 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                     Variable::Quantified { .. } | Variable::Unwrap(_) => {
                         drop(v1_ref);
                         drop(variables);
+                        // This path learns T <: t2. Enforce T's declared bound before storing
+                        // evidence that the solver may immediately use as T's answer.
+                        let upper = self.constrain_var_upper_bound(*v1, t2.clone());
                         let type_order = self.type_order;
                         self.solver.add_upper_bound(
                             *v1,
-                            t2.clone(),
+                            upper,
                             &mut |got, want| self.is_subset_eq(got, want),
                             &type_order,
                         )

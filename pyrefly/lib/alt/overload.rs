@@ -41,6 +41,7 @@ use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::callable::CallValue;
 use crate::alt::callable::CallWithTypes;
+use crate::alt::callable::InferredCall;
 use crate::alt::callable::ReturnTypeResolutionError;
 use crate::alt::expr::TypeOrExpr;
 use crate::alt::unwrap::HintRef;
@@ -1237,25 +1238,31 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
 
         let arg_errors = self.error_collector();
         let call_errors = self.error_collector();
-        let (res, specialization_errors, return_type_errors, argmap, defaults_used, table) = self
-            .callable_infer(
-                callable.1.signature.clone(),
-                Some(&metadata.kind),
-                tparams,
-                self_obj.cloned(),
-                args,
-                keywords,
-                arguments_range,
-                &arg_errors,
-                &call_errors,
-                // We intentionally drop the context here, as arg errors don't need it,
-                // and if there are any call errors, we'll log a "No matching overloads"
-                // error with the necessary context.
-                None,
-                hint,
-                contextually_opaque_defaults,
-                overload_ctor_targs.as_mut(),
-            );
+        let InferredCall {
+            ty: res,
+            specialization_errors,
+            return_type_errors,
+            argmap,
+            defaults_used,
+            overload_table: table,
+        } = self.callable_infer(
+            callable.1.signature.clone(),
+            Some(&metadata.kind),
+            tparams,
+            self_obj.cloned(),
+            args,
+            keywords,
+            arguments_range,
+            &arg_errors,
+            &call_errors,
+            // We intentionally drop the context here, as arg errors don't need it,
+            // and if there are any call errors, we'll log a "No matching overloads"
+            // error with the necessary context.
+            None,
+            hint,
+            contextually_opaque_defaults,
+            overload_ctor_targs.as_mut(),
+        );
         CalledOverload {
             func: callable,
             res,

@@ -3406,6 +3406,27 @@ def f(c: C[int]):
     "#,
 );
 
+testcase!(
+    test_pruned_generic_overload_does_not_report_its_bound_error,
+    r#"
+from typing import Callable, assert_type, overload
+
+def apply[T](fn: Callable[[T], str], value: T) -> str: ...
+
+@overload
+def convert[U: int](value: U) -> U: ...
+@overload
+def convert(value: str) -> str: ...
+def convert(value: int | str) -> int | str:
+    return value
+
+# Probing the generic branch adds U <: str from the required callback result, conflicting with
+# U's bound int. The later argument selects the str overload, so the discarded branch's error
+# must not be reported when the whole call is finalized.
+assert_type(apply(convert, "hello"), str)
+    "#,
+);
+
 // A captured branch that violates `B`'s bound fails the call. For `d: D[Any]`, the later overload
 // that only applies to `D[str]` must not be chosen in place of the first one.
 testcase!(

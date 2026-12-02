@@ -82,6 +82,236 @@ test(C())
  "#,
 );
 
+testcase!(
+    test_callable_union_checks_typevar_bound,
+    r#"
+from typing import Any, Callable, TypeVar, assert_type
+
+T = TypeVar("T", bound=int)
+
+def infer(f: Callable[[T, int], None] | Callable[[Any, T], None]) -> T: ...
+def callback(x: str, y: int) -> None: ...
+
+# The first arm requires T <: str, violating bound=int. Its inferences must be rolled back
+# so that the second arm can infer T = int from the callback's second parameter.
+assert_type(infer(callback), int)
+
+U = TypeVar("U", bound=int | str)
+def infer_union(f: Callable[[U, str], None] | Callable[[Any, U], None]) -> U: ...
+def callback_union(x: int | bytes, y: str) -> None: ...
+
+# Both arms are valid. An ordinary result uses the first complete success.
+assert_type(infer_union(callback_union), int)
+
+class Box[V]:
+    def __init__(self, f: Callable[[V, str], None] | Callable[[Any, V], None]) -> None: ...
+
+# A non-callable constructor result uses the same selection rule.
+assert_type(Box(callback_union), Box[int | bytes])
+ "#,
+);
+
+testcase!(
+    test_callable_union_prefers_non_callable_result,
+    r#"
+from typing import Any, Callable, assert_type
+
+class CallableValue:
+    def __call__(self) -> None: ...
+
+def infer[T](callback: Callable[[T, Any], None] | Callable[[Any, T], None]) -> T: ...
+def callable_first(x: CallableValue, y: int) -> None: ...
+def value_first(x: int, y: CallableValue) -> None: ...
+
+# Both union arms match. The non-callable result takes precedence in either encounter order.
+assert_type(infer(callable_first), int)
+assert_type(infer(value_first), int)
+    "#,
+);
+
+testcase!(
+    test_callable_union_backtracks_without_bound,
+    r#"
+from typing import Any, Callable, assert_type
+
+def infer[T](f: Callable[[T, int], None] | Callable[[Any, T], None], value: T) -> T: ...
+def callback(x: str, y: int) -> None: ...
+
+# The first arm matches the callback but conflicts with value. The second accepts both.
+assert_type(infer(callback, 1), int)
+assert_type(infer(callback, "value"), str)
+infer(callback, b"wrong")  # E: is not assignable
+
+def unwrap[T](value: T | list[T]) -> T: ...
+
+# The solver tries wrapped patterns before bare variables, so list[T] is tried first.
+assert_type(unwrap([1]), int)
+
+def unwrap_late[T](value: T | list[T], check: Callable[[T], None]) -> T: ...
+def accepts_list(value: list[int]) -> None: ...
+
+# A later argument can still require the bare T arm instead of the preferred list[T].
+assert_type(unwrap_late([1], accepts_list), list[int])
+    "#,
+);
+
+testcase!(
+    test_bounded_union_skips_incompatible_arms,
+    r#"
+from typing import assert_type
+
+def infer[T: int](
+    a: T | None, b: T | None, c: T | None, d: T | None,
+    e: T | None, f: T | None, g: T | None,
+) -> T: ...
+
+# Each None arm can be rejected locally. They must not exhaust the call's search budget.
+assert_type(infer(1, 2, 3, 4, 5, 6, 7), int)
+    "#,
+);
+
+testcase!(
+    test_bounded_call_preserves_nested_context,
+    r#"
+from typing import assert_type
+
+def make[T]() -> list[T]: ...
+def bounded[T: list[int]](value: T) -> T: ...
+
+# The inner call needs the bound as its return context before it solves T.
+assert_type(bounded(make()), list[int])
+    "#,
+);
+
+testcase!(
+    test_callable_typevar_upper_bound,
+    r#"
+from typing import Callable, TypeVar, assert_type
+
+T = TypeVar("T", bound=int)
+U = TypeVar("U", bound=int | str)
+
+def infer(f: Callable[[T], None]) -> T: ...
+def infer_union(f: Callable[[U], None]) -> U: ...
+def accepts_object(x: object) -> None: ...
+def accepts_float(x: float) -> None: ...
+def accepts_bool(x: bool) -> None: ...
+def accepts_int_bytes(x: int | bytes) -> None: ...
+def accepts_str(x: str) -> None: ...
+
+assert_type(infer(accepts_object), int)
+assert_type(infer(accepts_float), int)
+assert_type(infer(accepts_bool), bool)
+assert_type(infer_union(accepts_int_bytes), int)
+infer(accepts_str)  # E: `str` is not assignable to upper bound `int` of type variable `T`
+ "#,
+);
+
+testcase!(
+    test_callable_typevar_multiple_upper_bounds,
+    r#"
+from typing import Any, Callable, TypeVar, assert_type
+
+T = TypeVar("T", bound=int | str | bytes)
+
+def infer(f: Callable[[T], None], g: Callable[[T], None]) -> T: ...
+def accepts_int_str(x: int | str) -> None: ...
+def accepts_int_bytes(x: int | bytes) -> None: ...
+def accepts_any(x: Any) -> None: ...
+
+# Both requirements hold at once. Unioning the upper evidence would also admit str or bytes.
+assert_type(infer(accepts_int_str, accepts_int_bytes), int)
+assert_type(infer(accepts_int_bytes, accepts_int_str), int)
+assert_type(infer(accepts_any, accepts_int_str), int | str)
+assert_type(infer(accepts_int_str, accepts_any), int | str)
+ "#,
+);
+
+testcase!(
+    test_callable_typevar_bound_common_subclass,
+    r#"
+from typing import Callable, Protocol, TypeVar, assert_type, final
+
+class A: ...
+class B: ...
+class Both(A, B): ...
+
+T = TypeVar("T", bound=A)
+def infer(callback: Callable[[T], None], value: T) -> T: ...
+def infer_reversed(value: T, callback: Callable[[T], None]) -> T: ...
+def infer_only(callback: Callable[[T], None]) -> T: ...
+def infer_union(callback: Callable[[T], None] | Callable[[T, int], None], value: T) -> T: ...
+def accepts_b(value: B) -> None: ...
+
+# Incomparable bases can still have a common subclass that satisfies both upper requirements.
+assert_type(infer(accepts_b, Both()), Both)
+assert_type(infer_reversed(Both(), accepts_b), Both)
+assert_type(infer_union(accepts_b, Both()), Both)
+infer(accepts_b, A())  # E: is not assignable
+infer_reversed(A(), accepts_b)  # E: is not assignable
+
+class HasA(Protocol):
+    def a(self) -> None: ...
+class HasB(Protocol):
+    def b(self) -> None: ...
+class HasBoth:
+    def a(self) -> None: ...
+    def b(self) -> None: ...
+
+P = TypeVar("P", bound=HasA)
+def infer_protocol(callback: Callable[[P], None], value: P) -> P: ...
+def infer_protocol_reversed(value: P, callback: Callable[[P], None]) -> P: ...
+def accepts_has_b(value: HasB) -> None: ...
+
+assert_type(infer_protocol(accepts_has_b, HasBoth()), HasBoth)
+assert_type(infer_protocol_reversed(HasBoth(), accepts_has_b), HasBoth)
+
+@final
+class Closed: ...
+def accepts_closed(value: Closed) -> None: ...
+infer_only(accepts_closed)  # E: `Closed` is not assignable to upper bound `A`
+ "#,
+);
+
+testcase!(
+    test_constrained_typevar_keeps_symbolic_arguments,
+    r#"
+from typing import TypeVar, assert_type
+
+T = TypeVar("T", str, bytes)
+U = TypeVar("U", str, bytes)
+
+def concatenate(x: T, y: T) -> T:
+    return x + y
+
+def forward(value: U) -> None:
+    assert_type(concatenate(value, value), U)
+    concatenate(value, b"suffix")  # E: is not assignable to parameter `y` with type `U`
+    concatenate(b"prefix", value)  # E: Argument `U` is not assignable to parameter `y` with type `bytes`
+ "#,
+);
+
+testcase!(
+    test_bounded_callable_accepts_generic_consumer,
+    r#"
+from typing import Callable, TypeVar, assert_type
+
+class Parent: ...
+class Child(Parent): ...
+
+T = TypeVar("T", bound=Child)
+S = TypeVar("S", Parent, str)
+
+def consume(value: S) -> None: ...
+
+def use(fn: Callable[[T], None], value: T) -> T: ...
+def use_reversed(value: T, fn: Callable[[T], None]) -> T: ...
+
+assert_type(use(consume, Child()), Child)
+assert_type(use_reversed(Child(), consume), Child)
+ "#,
+);
+
 // A gradual type argument in the expected type must not suppress the bounds
 // check on the corresponding class type parameter (ref: #3525).
 testcase!(

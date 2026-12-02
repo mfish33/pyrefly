@@ -23,6 +23,7 @@ use crate::alt::answers_solver::AnswersSolver;
 use crate::alt::callable::CallArg;
 use crate::alt::callable::CallKeyword;
 use crate::alt::class::variance_inference::VarianceMap;
+use crate::alt::narrow::IntersectFallback;
 use crate::alt::overload::ArgsExpander;
 use crate::binding::binding::KeyVariance;
 use crate::error::collector::ErrorCollector;
@@ -122,6 +123,14 @@ impl<'solver, Ans: LookupAnswer> TypeOrder<'solver, Ans> {
 
     pub fn is_subclassable(self, cls: &Class) -> bool {
         self.0.is_subclassable(cls)
+    }
+
+    /// Intersect upper bounds while retaining possible common subclasses.
+    /// The fallback preserves overlaps such as two protocols implemented by one class, even when
+    /// neither protocol is a subtype of the other.
+    pub fn intersect_upper_bounds(self, left: &Type, right: &Type) -> Type {
+        self.0
+            .intersect_with_fallback(left, right, IntersectFallback::Right)
     }
 
     pub fn is_new_type(self, cls: &Class) -> bool {

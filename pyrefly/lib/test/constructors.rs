@@ -12,6 +12,7 @@ use pyrefly_types::function::FuncMetadata;
 use ruff_text_size::TextRange;
 
 use crate::alt::callable::CallArg;
+use crate::alt::callable::InferredCall;
 use crate::solver::solver::ArgumentKey;
 use crate::test::util::TestEnv;
 use crate::test::util::get_class;
@@ -38,7 +39,12 @@ fn test_explicit_new_receiver_with_ellipsis_inputs() {
             ];
             let metadata = FuncMetadata::method(&solver, &class, dunder::NEW);
             let errors = solver.error_collector();
-            let (_, specialization_errors, return_errors, argmap, _, _) = solver.callable_infer(
+            let InferredCall {
+                specialization_errors,
+                return_type_errors: return_errors,
+                argmap,
+                ..
+            } = solver.callable_infer(
                 Callable {
                     params: Params::Ellipsis,
                     ret: model_type,

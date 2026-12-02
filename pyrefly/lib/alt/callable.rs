@@ -26,6 +26,7 @@ use pyrefly_types::types::TParams;
 use pyrefly_util::display::DisplayWithCtx;
 use pyrefly_util::display::count;
 use pyrefly_util::display::pluralize;
+use pyrefly_util::lock::Mutex;
 use pyrefly_util::owner::Owner;
 use pyrefly_util::prelude::SliceExt;
 use pyrefly_util::prelude::VecExt;
@@ -43,6 +44,7 @@ use starlark_map::small_set::SmallSet;
 
 use crate::alt::answers::LookupAnswer;
 use crate::alt::answers_solver::AnswersSolver;
+use crate::alt::answers_solver::CallInferenceSnapshot;
 use crate::alt::answers_solver::TypeCheckOptions;
 use crate::alt::expr::ArgumentCache;
 use crate::alt::expr::ExprOptions;
@@ -56,6 +58,7 @@ use crate::alt::shape_extension::shape_extension_vars;
 use crate::alt::solve::Iterable;
 use crate::alt::unwrap::HintRef;
 use crate::alt::unwrap::MAX_HINT_WIDTH;
+use crate::binding::binding::LambdaParamId;
 use crate::config::error_kind::ErrorKind;
 use crate::error::collector::ErrorCollector;
 use crate::error::context::ErrorContext;
@@ -70,6 +73,7 @@ use crate::solver::solver::OverloadTable;
 use crate::solver::solver::QuantifiedHandle;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::TypeVarSpecializationError;
+use crate::solver::solver::UnionChoices;
 use crate::types::callable::Callable;
 use crate::types::callable::Param;
 use crate::types::callable::ParamList;
@@ -82,6 +86,9 @@ use crate::types::types::Type;
 use crate::types::types::Var;
 
 const MIN_FLATTEN_CALL_DEPTH: u32 = 2;
+
+/// Bound the product of independent union choices. An unfinished search has a gradual result.
+const MAX_UNION_ATTEMPTS: usize = 64;
 
 fn is_non_empty_container_literal(x: &Expr) -> bool {
     match x {
@@ -120,7 +127,7 @@ fn nests_calls_to_depth_with(x: &Expr, depth: u32, container: fn(&Expr) -> bool)
 pub struct CallWithTypes(Owner<Type>);
 
 /// A call argument retains its expression when contextual checking is needed.
-/// Prepared values share inference only within their owning constructor invocation.
+/// Prepared values share inference only within their owning call.
 #[derive(Clone, Copy, Debug)]
 pub enum CallValue<'a> {
     Plain(TypeOrExpr<'a>),
@@ -446,6 +453,32 @@ struct ForwardedOverloadCall<'a, 'b> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ReturnTypeResolutionError {
     TypeLevelDsl(ShapeError),
+}
+
+/// The result of checking one callable, before its diagnostics are published by the caller.
+pub struct InferredCall {
+    pub ty: Type,
+    pub specialization_errors: Vec<TypeVarSpecializationError>,
+    pub return_type_errors: Vec<ReturnTypeResolutionError>,
+    pub argmap: ArgMap,
+    pub defaults_used: SmallSet<Quantified>,
+    pub overload_table: OverloadTable,
+}
+
+/// Successful call outputs captured while the attempt's solver answers are still installed.
+struct CallAlternative {
+    return_type: Type,
+    /// None for ordinary calls. Each constructor row keeps its class type arguments correlated.
+    constructor_solutions: Option<Vec<Vec<Type>>>,
+    lambda_types: Vec<(LambdaParamId, Type)>,
+}
+
+/// One complete call attempt, including the state to publish if it is selected.
+struct UnionCallAttempt {
+    inferred: InferredCall,
+    arg_errors: ErrorCollector,
+    call_errors: ErrorCollector,
+    state: CallInferenceSnapshot,
 }
 
 impl Ranged for CallArg<'_> {
@@ -1336,6 +1369,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .chain(args.iter().map(|arg| (arg, false)))
             .enumerate()
         {
+            if call_errors.has_hard() {
+                call_context.reject_union_attempt();
+            }
             let argument = ArgumentKey::Positional(argument_index);
             let call_context = &call_context.clone().with_argument(argument);
             let mut arg_pre = arg.pre_eval(self, arg_errors);
@@ -1821,6 +1857,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         };
         let mut splat_kwargs: Vec<(Type, TextRange, SplatSource)> = Vec::new();
         for (keyword_index, kw) in keywords.iter().enumerate() {
+            if call_errors.has_hard() {
+                call_context.reject_union_attempt();
+            }
             let argument = ArgumentKey::Keyword(keyword_index);
             let call_context = &call_context.clone().with_argument(argument);
             match kw.arg {
@@ -2543,10 +2582,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     // Callers can pass the same error collector for both, and most callers do. We use two collectors
     // for overload matching.
     //
-    // Returns: (return_type, specialization_errors, return_type_errors, argmap, defaults_used,
-    // overload_table), where argmap maps each argument's position to the parameter it was
-    // matched against and defaults_used contains type parameters that reached their declared
-    // default during finishing.
+    // The result keeps specialization and return-resolution errors separate from argument errors
+    // so that callers can select an inference attempt before publishing its diagnostics.
     pub fn callable_infer(
         &self,
         callable: Callable,
@@ -2562,14 +2599,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         hint: Option<HintRef>,
         contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
         mut ctor_targs: Option<&mut TArgs>,
-    ) -> (
-        Type,
-        Vec<TypeVarSpecializationError>,
-        Vec<ReturnTypeResolutionError>,
-        ArgMap,
-        SmallSet<Quantified>,
-        OverloadTable,
-    ) {
+    ) -> InferredCall {
         let hint = HintRef::filter_for_call(hint, tparams);
         self.callable_infer_with_hint(
             hint,
@@ -2577,7 +2607,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             arg_errors,
             (callable, self_obj),
             |(callable, self_obj), cur_hint, cur_call_errors, cur_arg_errors| {
-                self.callable_infer_inner(
+                self.callable_infer_with_backtracking(
                     callable,
                     callable_name,
                     tparams,
@@ -2593,11 +2623,256 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                     &mut ctor_targs,
                 )
             },
-            |ret| &ret.0,
+            |ret| &ret.ty,
         )
     }
 
-    fn callable_infer_inner(
+    /// Capture a successful attempt's outputs before rollback changes its solver variables.
+    /// The return type is already finished. Expand constructor arguments per overload row and
+    /// lambda hints in the current context so they retain this attempt's inferred answers.
+    fn capture_call_alternative(
+        &self,
+        inferred: &InferredCall,
+        ctor_targs: Option<&TArgs>,
+    ) -> CallAlternative {
+        let constructor_solutions = ctor_targs.map(|targs| {
+            self.solver()
+                .per_row(&inferred.overload_table, || {
+                    targs
+                        .as_slice()
+                        .iter()
+                        .map(|ty| self.solver().expand(ty.clone(), self))
+                        .collect::<Vec<_>>()
+                })
+                .into_vec()
+        });
+        let lambda_types = self
+            .snapshot_lambda_param_types()
+            .into_iter()
+            .filter_map(|(id, ty)| ty.map(|ty| (id, self.solver().expand(ty, self))))
+            .collect();
+        CallAlternative {
+            return_type: inferred.ty.clone(),
+            constructor_solutions,
+            lambda_types,
+        }
+    }
+
+    /// Infer a call by backtracking over union choices made during argument matching.
+    /// Each attempt checks the complete call so later arguments can reject earlier union choices.
+    /// The first non-callable success takes precedence over callable alternatives. If all
+    /// successful results are callable, retain their specializations for later invocations.
+    fn callable_infer_with_backtracking(
+        &self,
+        callable: Callable,
+        callable_name: Option<&FunctionKind>,
+        tparams: Option<&TParams>,
+        self_obj: Option<Type>,
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+        arguments_range: TextRange,
+        arg_errors: &ErrorCollector,
+        call_errors: &ErrorCollector,
+        context: Option<&dyn Fn() -> ErrorContext>,
+        hint: Option<&Type>,
+        contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
+        ctor_targs: &mut Option<&mut TArgs>,
+    ) -> InferredCall {
+        // TODO: Measure repeated nested-call inference during union backtracking before adding
+        // argument caches. Any reuse must preserve contextual typing and inference diagnostics.
+
+        // Supply types specific to this callable. The snapshot also follows argument types,
+        // constructor type arguments, first-use answers, and contextual lambda hints.
+        let callable_ty = Type::Callable(Box::new(callable.clone()));
+        let mut rollback_roots = vec![&callable_ty];
+        rollback_roots.extend(self_obj.as_ref());
+        rollback_roots.extend(hint);
+        // Recursive subset checks discover union choices as each attempt matches its arguments.
+        let choices = Mutex::new(UnionChoices::default());
+        // One attempt supplies diagnostics and state. Successful specializations are accumulated
+        // separately because a returned callable may need more than one applicable signature.
+        let mut best_attempt: Option<UnionCallAttempt> = None;
+        let mut alternatives = Vec::new();
+        // Distinguish exhausting the choices from stopping at MAX_UNION_ATTEMPTS.
+        let mut search_exhausted = false;
+        for _ in 0..MAX_UNION_ATTEMPTS {
+            let _lambda_context = self.enter_lambda_binding_context([]);
+            let before = self.snapshot_call_inference(
+                &rollback_roots,
+                args,
+                keywords,
+                ctor_targs.as_deref(),
+            );
+            let attempt_arg_errors = self.error_collector();
+            let attempt_call_errors = self.error_collector();
+            let inferred = self.callable_infer_attempt(
+                callable.clone(),
+                callable_name,
+                tparams,
+                self_obj.clone(),
+                args,
+                keywords,
+                arguments_range,
+                &attempt_arg_errors,
+                &attempt_call_errors,
+                context,
+                hint,
+                contextually_opaque_defaults,
+                ctor_targs,
+                &choices,
+            );
+            let accepted =
+                !attempt_call_errors.has_hard() && inferred.specialization_errors.is_empty();
+            let has_more = choices.lock().advance(accepted);
+            if accepted {
+                // __init__ returns None, but construction produces the instance in self_obj:
+                //
+                //     from typing import Any, Callable
+                //
+                //     class Wrapper[T: int | str]:
+                //         def __init__(
+                //             self, fn: Callable[[T, str], None] | Callable[[Any, T], None]
+                //         ) -> None: ...
+                //         def __call__(self, value: T) -> None: ...
+                //
+                //     def callback(x: int, y: str) -> None: ...
+                //     wrapped = Wrapper(callback)
+                //     wrapped(1)    # Requires Wrapper[int].
+                //     wrapped("x")  # Requires Wrapper[str].
+                //
+                // The first fn arm infers T = int; the second infers T = str. Inspect self_obj
+                // to retain both. Checking __init__'s None would stop at Wrapper[int] and reject
+                // wrapped("x"), even though the second specialization accepts it.
+                let result = match (ctor_targs.is_some(), callable_name, &self_obj) {
+                    (true, Some(name), Some(obj))
+                        if name.function_name().as_ref() == &dunder::INIT =>
+                    {
+                        obj
+                    }
+                    _ => &inferred.ty,
+                };
+                // Return the first non-callable success even after collecting callable results.
+                // If every success is callable, preserve their alternative signatures.
+                if (!has_more && alternatives.is_empty())
+                    // Var and Any may represent callable values. For simplicity, treat them as
+                    // non-callable for result selection and return this success.
+                    || matches!(result, Type::Var(_) | Type::Any(_))
+                    // Resolving the call target includes instances defining __call__. A failure
+                    // means this result has no usable callable signatures to preserve.
+                    || self.as_call_target(result.clone()).is_error()
+                {
+                    arg_errors.extend(attempt_arg_errors);
+                    call_errors.extend(attempt_call_errors);
+                    return inferred;
+                }
+                alternatives.push(self.capture_call_alternative(&inferred, ctor_targs.as_deref()));
+            }
+            // Retain the best diagnostic candidate separately from successful specializations.
+            let keep = best_attempt.as_ref().is_none_or(|previous| {
+                (
+                    attempt_call_errors.len_hard() + inferred.specialization_errors.len(),
+                    attempt_arg_errors.len_hard(),
+                ) < (
+                    previous.call_errors.len_hard() + previous.inferred.specialization_errors.len(),
+                    previous.arg_errors.len_hard(),
+                )
+            });
+            if keep {
+                best_attempt = Some(UnionCallAttempt {
+                    inferred,
+                    arg_errors: attempt_arg_errors,
+                    call_errors: attempt_call_errors,
+                    state: self.snapshot_call_inference(
+                        &rollback_roots,
+                        args,
+                        keywords,
+                        ctor_targs.as_deref(),
+                    ),
+                });
+            }
+            self.restore_call_inference(before, ctor_targs.as_deref_mut());
+            if !has_more {
+                search_exhausted = true;
+                break;
+            }
+        }
+        if !search_exhausted {
+            // We reached MAX_UNION_ATTEMPTS while choices remained untried.
+            // An untried choice could accept the call or add another callable signature.
+            // Return Any without speculative errors because the search is incomplete.
+            //
+            // TODO: Report when the union search reaches MAX_UNION_ATTEMPTS.
+            // Returning implicit Any here can hide invalid calls, including when
+            // none of the attempted choices succeeded.
+            if let Some(targs) = ctor_targs {
+                targs.as_mut().fill(self.heap.mk_any_implicit());
+            }
+            return InferredCall {
+                ty: self.heap.mk_any_implicit(),
+                specialization_errors: Vec::new(),
+                return_type_errors: Vec::new(),
+                argmap: ArgMap::new(),
+                defaults_used: SmallSet::new(),
+                overload_table: OverloadTable::default(),
+            };
+        }
+        // Every attempt was rolled back. Restore the best attempt's state and publish its diagnostics.
+        let UnionCallAttempt {
+            inferred,
+            arg_errors: selected_arg_errors,
+            call_errors: selected_call_errors,
+            state,
+        } = best_attempt.expect("union inference checks at least one call");
+        self.restore_call_inference(state, ctor_targs.as_deref_mut());
+        arg_errors.extend(selected_arg_errors);
+        call_errors.extend(selected_call_errors);
+        if alternatives.len() <= 1 {
+            // This is either the closest failure or the sole success. One union alternative can
+            // still contain several overload rows, so preserve its original table and state.
+            return inferred;
+        }
+
+        let mut successful_returns = Vec::new();
+        let mut constructor_solutions = Vec::new();
+        let mut successful_lambda_types: SmallMap<LambdaParamId, Vec<Type>> = SmallMap::new();
+        for alternative in alternatives {
+            successful_returns.push(alternative.return_type);
+            if let Some(solutions) = alternative.constructor_solutions {
+                constructor_solutions.extend(solutions);
+            }
+            for (id, ty) in alternative.lambda_types {
+                successful_lambda_types.entry(id).or_default().push(ty);
+            }
+        }
+        // Each return type already contains its attempt's solutions. Combine whole specializations
+        // to preserve correlations, such as a context type and its corresponding ParamSpec.
+        let ty = Type::combine_overload_results(successful_returns, self.heap, self)
+            .expect("accepted union alternatives have at least one result");
+
+        // Constructors build their instances later, so carry the correlated type arguments forward.
+        // Each successful constructor attempt contributes at least one solution row.
+        let overload_table = match ctor_targs {
+            Some(targs) => self.solver().retain_targ_solutions(
+                targs,
+                constructor_solutions,
+                self.uniques,
+                self,
+            ),
+            None => OverloadTable::default(),
+        };
+
+        // A lambda can receive different parameter hints in each successful attempt.
+        for (id, types) in successful_lambda_types {
+            self.set_lambda_param_type(id, self.unions(types));
+        }
+        InferredCall {
+            ty,
+            overload_table,
+            ..inferred
+        }
+    }
+
+    fn callable_infer_attempt(
         &self,
         callable: Callable,
         callable_name: Option<&FunctionKind>,
@@ -2612,18 +2887,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         hint: Option<&Type>,
         contextually_opaque_defaults: Option<&SmallSet<Quantified>>,
         ctor_targs: &mut Option<&mut TArgs>,
-    ) -> (
-        Type,
-        Vec<TypeVarSpecializationError>,
-        Vec<ReturnTypeResolutionError>,
-        ArgMap,
-        SmallSet<Quantified>,
-        OverloadTable,
-    ) {
+        union_choices: &Mutex<UnionChoices>,
+    ) -> InferredCall {
         let call_boundary = CallBoundary::new();
         let call_context = call_boundary
             .context()
-            .with_argument_side(ArgumentSide::Got);
+            .with_argument_side(ArgumentSide::Got)
+            .with_union_choices(union_choices);
 
         let (callable_qs, mut callable, mut shape_extension_vars) = if let Some(tparams) = tparams {
             let instantiate = |callable| {
@@ -2889,13 +3159,13 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .map(ReturnTypeResolutionError::TypeLevelDsl)
             .collect();
 
-        (
-            ret,
-            errors,
+        InferredCall {
+            ty: ret,
+            specialization_errors: errors,
             return_type_errors,
             argmap,
             defaults_used,
             overload_table,
-        )
+        }
     }
 }

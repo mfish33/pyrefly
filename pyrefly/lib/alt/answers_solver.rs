@@ -47,6 +47,7 @@ use pyrefly_util::recurser::Guard;
 use pyrefly_util::uniques::UniqueFactory;
 use pyrefly_util::visit::Visit;
 use pyrefly_util::visit::VisitMut;
+use ruff_python_ast::Expr;
 use ruff_python_ast::name::Name;
 use ruff_text_size::TextRange;
 use starlark_map::Hashed;
@@ -67,6 +68,9 @@ use crate::alt::answers::Solutions;
 use crate::alt::answers::SolutionsEntry;
 use crate::alt::answers::SolutionsTable;
 use crate::alt::answers::TraceSideEffects;
+use crate::alt::callable::CallArg;
+use crate::alt::callable::CallKeyword;
+use crate::alt::expr::TypeOrExpr;
 use crate::alt::traits::Solve;
 use crate::alt::traits::SolveResult;
 use crate::alt::types::class_metadata::DjangoReverseRelationIndex;
@@ -101,6 +105,7 @@ use crate::solver::solver::PinError;
 use crate::solver::solver::Solver;
 use crate::solver::solver::SubsetError;
 use crate::solver::solver::VarRecurser;
+use crate::solver::solver::VarSnapshot;
 use crate::solver::type_order::TypeOrder;
 use crate::types::class::Class;
 use crate::types::class::ClassFields;
@@ -109,6 +114,7 @@ use crate::types::equality::TypeEq;
 use crate::types::equality::TypeEqCtx;
 use crate::types::stdlib::Stdlib;
 use crate::types::type_info::TypeInfo;
+use crate::types::types::TArgs;
 use crate::types::types::TParams;
 use crate::types::types::Type;
 use crate::types::types::Var;
@@ -1955,6 +1961,14 @@ struct LambdaBindingFrame {
     generation: u64,
 }
 
+/// Solver variables, constructor type arguments, and lambda hints from the same call attempt.
+/// Restore them together so a later attempt cannot inherit only part of an earlier one's state.
+pub(crate) struct CallInferenceSnapshot {
+    variables: VarSnapshot,
+    constructor_type_args: Option<TArgs>,
+    lambda_types: Vec<(LambdaParamId, Option<Type>)>,
+}
+
 pub(crate) struct LambdaBindingContext<'a> {
     state: &'a ThreadState,
     depth: usize,
@@ -2502,6 +2516,73 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             .cloned()
     }
 
+    /// Capture a call's constructor type arguments and state reachable from its arguments,
+    /// supplied types, first-use answers, and contextual lambda hints. Resolves named arguments
+    /// before capture so their cached bindings' shared variables are included. Other expressions
+    /// retain their contextual inference. Constructor type arguments are copied because inference
+    /// can replace their entries as well as mutate the solver variables they reference.
+    /// Restore on the same module and calculation frame, with the same constructor destination.
+    /// Diagnostics, argument caches, and attempt-local variables remain the caller's responsibility.
+    /// Dropping the snapshot keeps the current state; restoring it requires an explicit call.
+    pub(crate) fn snapshot_call_inference(
+        &self,
+        types: &[&Type],
+        args: &[CallArg],
+        keywords: &[CallKeyword],
+        constructor_type_args: Option<&TArgs>,
+    ) -> CallInferenceSnapshot {
+        let values = args
+            .iter()
+            .map(|arg| {
+                let (CallArg::Arg(value) | CallArg::Star(value, _)) = arg;
+                *value
+            })
+            .chain(keywords.iter().map(|keyword| keyword.value));
+        let mut roots = types.to_vec();
+        let mut named_argument_types = Vec::new();
+        // This lookup discovers variables for rollback. Each attempt reports its diagnostics
+        // when it checks the original expressions with their parameter context.
+        let lookup_errors = self.error_collector();
+        for value in values {
+            match value.as_type_or_expr() {
+                TypeOrExpr::Type(ty, _) => roots.push(ty),
+                TypeOrExpr::Expr(Expr::Name(_)) => {
+                    named_argument_types.push(value.infer(self, &lookup_errors));
+                }
+                _ => {}
+            }
+        }
+        roots.extend(named_argument_types.iter());
+        let first_use_types = self.active_first_use_types();
+        let lambda_types = self.snapshot_lambda_param_types();
+        roots.extend(first_use_types.iter());
+        roots.extend(lambda_types.iter().filter_map(|(_, ty)| ty.as_ref()));
+        if let Some(targs) = constructor_type_args {
+            roots.extend(targs.as_slice());
+        }
+        CallInferenceSnapshot {
+            variables: self.solver().snapshot_reachable_vars(&roots),
+            constructor_type_args: constructor_type_args.cloned(),
+            lambda_types,
+        }
+    }
+
+    /// Restore solver variables, constructor type arguments, and lambda hints together.
+    /// Use the same constructor destination as at capture, including None for ordinary calls.
+    pub(crate) fn restore_call_inference(
+        &self,
+        snapshot: CallInferenceSnapshot,
+        constructor_type_args: Option<&mut TArgs>,
+    ) {
+        match (snapshot.constructor_type_args, constructor_type_args) {
+            (Some(saved), Some(destination)) => *destination = saved,
+            (None, None) => {}
+            _ => unreachable!("restore requires the same constructor destination as capture"),
+        }
+        self.solver().restore_vars(snapshot.variables);
+        self.restore_lambda_param_types(&snapshot.lambda_types);
+    }
+
     /// Capture contextual lambda types owned by the current binding for a speculative call.
     pub(crate) fn snapshot_lambda_param_types(&self) -> Vec<(LambdaParamId, Option<Type>)> {
         let Some(CalcId(_, AnyIdx::Key(owner))) = self.stack().peek() else {
@@ -2515,7 +2596,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Restore contextual lambda types, including removing entries installed by a failed probe.
-    pub(crate) fn restore_lambda_param_types(&self, snapshot: &[(LambdaParamId, Option<Type>)]) {
+    fn restore_lambda_param_types(&self, snapshot: &[(LambdaParamId, Option<Type>)]) {
         self.invalidate_lambda_binding_context(None);
         let mut types = self.thread_state.lambda_param_types.borrow_mut();
         for (id, ty) in snapshot {

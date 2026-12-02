@@ -821,6 +821,180 @@ reveal_type(bare_fn) # E: Wrapper[[a: int], str]
 );
 
 testcase!(
+    test_paramspec_decorator_union_with_bounded_context,
+    r#"
+from typing import Any, Callable, Concatenate, Generic, ParamSpec, TypeVar, assert_type
+
+class Context: ...
+C = TypeVar("C", bound=Context)
+P = ParamSpec("P")
+
+class TestFunction(Generic[C, P]):
+    def __call__(self, ctx: C, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+def decorate() -> Callable[
+    [Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None]],
+    TestFunction[C, P],
+]: ...
+
+class Owner:
+    @decorate()
+    def method(self, ctx: Context, i: int) -> None: ...
+
+@decorate()
+def function(ctx: Context, i: int) -> None: ...
+
+ctx = Context()
+# The method's Owner parameter belongs to the Any prefix. C comes from ctx: Context,
+# leaving only i: int in P, just as for the decorated standalone function.
+assert_type(Owner().method(ctx, 42), None)
+assert_type(Owner().method(ctx, i=42), None)
+assert_type(function(ctx, 42), None)
+Owner().method(ctx, "wrong")  # E: Argument `Literal['wrong']` is not assignable to parameter `i` with type `int`
+function(ctx, "wrong")  # E: Argument `Literal['wrong']` is not assignable to parameter `i` with type `int`
+ "#,
+);
+
+testcase!(
+    test_callable_union_keeps_bounded_alternatives,
+    r#"
+from typing import Any, Callable, Concatenate, Self, assert_type
+
+class Context: ...
+class Owner: ...
+class Both(Context, Owner): ...
+
+def apply[C: Context, **P](
+    fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+    context: C,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None: ...
+
+def callback(owner: Owner, ctx: Context, i: int) -> None: ...
+
+# The remaining arguments select different interpretations of the same callback.
+assert_type(apply(callback, Both(), Context(), 42), None)
+assert_type(apply(callback, Context(), 42), None)
+assert_type(apply(callback, Both(), ctx=Context(), i=42), None)
+apply(callback, Both(), Context(), "wrong")  # E: is not assignable
+apply(callback, Context(), "wrong")  # E: is not assignable
+
+def apply_reversed[C: Context, **P](
+    fn: Callable[Concatenate[Any, C, P], None] | Callable[Concatenate[C, P], None],
+    context: C,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None: ...
+
+assert_type(apply_reversed(callback, Both(), Context(), 42), None)
+assert_type(apply_reversed(callback, Context(), 42), None)
+
+def apply_late[C: Context, **P](
+    context: C,
+    fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None: ...
+
+assert_type(apply_late(Both(), callback, Context(), 42), None)
+assert_type(apply_late(Both(), callback, 42), None)
+
+def adapt[C: Context, **P](
+    fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+) -> Callable[Concatenate[C, P], None]: ...
+
+# Neither arm has been ruled out, so both complete signatures must remain callable.
+adapted = adapt(callback)
+assert_type(adapted(Both(), Context(), 42), None)
+assert_type(adapted(Context(), 42), None)
+adapted(Context(), Context(), 42)  # E: is not assignable
+
+def adapt_unbounded[C, **P](
+    fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+) -> Callable[Concatenate[C, P], None]: ...
+
+# Callable alternatives are also retained when C has no declared bound.
+unbounded = adapt_unbounded(callback)
+assert_type(unbounded(Owner(), Context(), 42), None)
+assert_type(unbounded(Context(), 42), None)
+unbounded(Context(), Context(), 42)  # E: is not assignable
+
+type Callback[C: Context, **P] = (
+    Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None]
+)
+def adapt_alias[C: Context, **P](fn: Callback[C, P]) -> Callable[Concatenate[C, P], None]: ...
+
+aliased = adapt_alias(callback)
+assert_type(aliased(Both(), Context(), 42), None)
+assert_type(aliased(Context(), 42), None)
+
+def select[C: Context, **P](
+    callbacks: tuple[
+        Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+        Callable[Concatenate[C, P], None],
+    ],
+) -> Callable[Concatenate[C, P], None]: ...
+
+# The second tuple component rules out the direct arm chosen for the first component.
+selected = select((callback, callback))
+assert_type(selected(Both(), Context(), 42), None)
+
+class Wrapper[C: Context, **P]:
+    def __init__(
+        self,
+        fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+    ) -> None: ...
+    def __call__(self, context: C, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+# Construction must preserve the same alternatives as the factory function.
+wrapped = Wrapper(callback)
+assert_type(wrapped(Both(), Context(), 42), None)
+assert_type(wrapped(Context(), 42), None)
+wrapped(Context(), Context(), 42)  # E: is not assignable
+
+class NewWrapper[C: Context, **P]:
+    def __new__(
+        cls,
+        fn: Callable[Concatenate[C, P], None] | Callable[Concatenate[Any, C, P], None],
+    ) -> Self: ...
+    def __call__(self, context: C, *args: P.args, **kwargs: P.kwargs) -> None: ...
+
+# __new__ returns the constructed callable, rather than None like __init__.
+new_wrapped = NewWrapper(callback)
+assert_type(new_wrapped(Both(), Context(), 42), None)
+assert_type(new_wrapped(Context(), 42), None)
+new_wrapped(Context(), Context(), 42)  # E: is not assignable
+    "#,
+);
+
+testcase!(
+    test_callable_union_single_alternative_keeps_overload_rows,
+    r#"
+from typing import Callable, Concatenate, assert_type, overload
+
+class Wrapper[**P, R]:
+    def __init__(
+        self, fn: Callable[P, R] | Callable[Concatenate[str, P], bytes],
+    ) -> None: ...
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+@overload
+def callback(value: int) -> int: ...
+@overload
+def callback(value: str) -> str: ...
+def callback(value: int | str) -> int | str:
+    return value
+
+# Only Callable[P, R] matches. Its overload rows must keep each input paired with its return type.
+wrapped = Wrapper(callback)
+assert_type(wrapped(1), int)
+assert_type(wrapped("value"), str)
+wrapped(b"wrong")  # E: No matching overload
+    "#,
+);
+
+testcase!(
     test_paramspec_named_params_before_args,
     r#"
 from typing import ParamSpec, TypeVar, Callable

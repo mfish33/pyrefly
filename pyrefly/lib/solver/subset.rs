@@ -1563,12 +1563,22 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 // Each branch is probed from the same starting state, so one branch's inferences
                 // cannot be read by the next.
                 self.probe(&captured_vars, |me| {
-                    me.is_subset_eq(&branch, want).is_ok().then(|| {
+                    // A generic overload can create parameters after this probe's snapshot.
+                    // Remember the handle checkpoint so we can find their deferred errors too.
+                    let start = me.active_call_context.deferred_quantified_count();
+                    let result = me.is_subset_eq(&branch, want);
+                    // Move fresh-parameter errors out of global state before checking result:
+                    // failed matches discard them, while captured matches retain them on the branch.
+                    // The probe restores errors on captured_vars, but cannot restore these new IDs.
+                    let branch_vars = me.active_call_context.deferred_quantified_vars_since(start);
+                    let branch_errors = me.solver.take_instantiation_errors(&branch_vars);
+                    result.is_ok().then(|| {
                         me.solver.extract_overload_branch(
                             branch_index,
                             &captured_vars,
                             &param_vars,
                             &free_quantified_vars_in_call,
+                            branch_errors,
                         )
                     })
                 })
@@ -2233,10 +2243,31 @@ impl<'solver, 'subset, Ans: LookupAnswer> Subset<'solver, 'subset, Ans> {
                 if l_vs.is_empty() && u_union.members.contains(l) {
                     return Ok(());
                 }
-                let ordered_us = self.solver.partial_sort_by_vars(&u_union.members);
                 let mut error = None;
-                // Take the first successful match.
-                for (u, vs) in ordered_us {
+                let ordered_us = self.solver.partial_sort_by_vars(&u_union.members);
+                // A local match can specialize a TypeVar or ParamSpec in a way that a later
+                // argument rejects. Select one arm per call attempt so the complete call checks
+                // that choice before committing its inferences.
+                let choice = if !l_vs.is_empty()
+                    || u_union
+                        .members
+                        .iter()
+                        .any(|u| u.any(|ty| matches!(ty, Type::Var(_))))
+                {
+                    let fallback_start = u_union
+                        .members
+                        .iter()
+                        .filter(|u| !matches!(u, Type::Var(_)))
+                        .count();
+                    self.active_call_context
+                        .select_union_arm(u_union.members.len(), fallback_start)
+                } else {
+                    None
+                };
+                for (index, (u, vs)) in ordered_us.enumerate() {
+                    if choice.is_some_and(|choice| choice != index) {
+                        continue;
+                    }
                     let all_vs = l_vs.iter().copied().chain(vs).collect::<Vec<_>>();
                     match self.with_snapshot(&all_vs, |me| me.is_subset_eq(l, u)) {
                         SubsetWithSnapshotResult::Ok => return Ok(()),
